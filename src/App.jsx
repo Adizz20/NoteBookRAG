@@ -106,6 +106,11 @@ function Message({ msg }) {
             <span key={i}>{l}{i < a.length - 1 && <br />}</span>
           ))}
         </div>
+        {msg.webSearchUsed && (
+          <div className="flex items-center gap-1.5 px-1 mt-0.5">
+            <span className="text-[10px] font-mono text-[#f5a623]/70 tracking-wide">&#128269; Web search used</span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -178,7 +183,9 @@ export default function NotebookLM() {
       const data = await response.json();
       setMessages(prev => [...prev, {
         role: "assistant", content: data.answer,
-        retrievedChunks: data.chunks.map(c => ({ chunk: c })), id: Date.now() + 1,
+        retrievedChunks: data.chunks.map(c => ({ chunk: c })),
+        webSearchUsed: data.webSearchUsed,
+        id: Date.now() + 1,
       }]);
     } catch (err) {
       setMessages(prev => [...prev, { role: "error", content: err.message || "Something went wrong.", id: Date.now() + 1 }]);

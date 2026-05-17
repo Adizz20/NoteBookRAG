@@ -117,6 +117,71 @@ const embeddings = new LocalEmbeddings();
 let vectorStore = null;
 let documentMetadata = null;
 
+// ── CRAG Helper Functions ──
+
+/**
+ * Asks the LLM to evaluate whether retrieved context is sufficient
+ * to answer the user's question. Returns "Correct", "Incorrect", or "Ambiguous".
+ */
+async function evaluateRetrieval(contextStr, query) {
+  const evalMessages = [
+    {
+      role: "system",
+      content: "You are an evaluator for a Retrieval-Augmented Generation system. Your job is to assess whether the provided document context contains sufficient and relevant information to answer the user's question. Reply strictly with one word: 'Correct', 'Incorrect', or 'Ambiguous'."
+    },
+    {
+      role: "user",
+      content: `Context:\n${contextStr}\n\nQuestion: ${query}`
+    }
+  ];
+
+  try {
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: process.env.MODEL_ID || "openrouter/free",
+        messages: evalMessages,
+        temperature: 0.1
+      })
+    });
+
+    const data = await response.json();
+    if (data.choices?.[0]?.message) {
+      const reply = data.choices[0].message.content.trim().toLowerCase();
+      if (reply.includes("correct") && !reply.includes("incorrect")) return "Correct";
+      if (reply.includes("incorrect")) return "Incorrect";
+    }
+  } catch (err) {
+    console.warn("CRAG evaluation failed, defaulting to Ambiguous:", err.message);
+  }
+
+  return "Ambiguous";
+}
+
+/**
+ * Searches Wikipedia for the given query and returns formatted context + chunks.
+ * Returns null if no results found.
+ */
+async function searchWikipedia(query) {
+  const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&utf8=&format=json`;
+  const response = await fetch(url);
+  const data = await response.json();
+
+  if (data.query?.search?.length > 0) {
+    const results = data.query.search.slice(0, 3);
+    return {
+      context: results.map(r => r.title + " - " + r.snippet.replace(/<[^>]+>/g, '')).join("\n\n"),
+      chunks: results.map(r => "[Wikipedia] " + r.title + ": " + r.snippet.replace(/<[^>]+>/g, ''))
+    };
+  }
+
+  return null;
+}
+
 app.post('/api/upload', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "No file uploaded" });
@@ -167,18 +232,47 @@ app.post('/api/chat', async (req, res) => {
       return res.status(400).json({ error: "No document indexed yet. Please upload a document first." });
     }
 
+    // 1. Retrieve chunks from vector store
     const retriever = vectorStore.asRetriever({ k: 4 });
     const retrievedDocs = await retriever.invoke(query);
-    const contextStr = retrievedDocs.map(d => d.pageContent).join("\n\n");
+    let contextStr = retrievedDocs.map(d => d.pageContent).join("\n\n");
+    let chunks = retrievedDocs.map(d => d.pageContent);
 
-    const systemPrompt = `You are a document assistant. Answer questions ONLY using the provided document context. 
-If the answer isn't in the context, say "I couldn't find that in the document."
+    // 2. CRAG: Evaluate retrieval quality
+    let webSearchUsed = false;
+    const evaluation = await evaluateRetrieval(contextStr, query);
+    console.log(`CRAG evaluation: "${evaluation}" for query: "${query}"`);
+
+    // 3. Fallback to Wikipedia if context is insufficient
+    if (evaluation !== "Correct") {
+      try {
+        const wikiResults = await searchWikipedia(query);
+        if (wikiResults) {
+          webSearchUsed = true;
+          if (evaluation === "Incorrect") {
+            // Context is wrong — replace entirely with Wikipedia
+            contextStr = "Wikipedia Results:\n" + wikiResults.context;
+            chunks = wikiResults.chunks;
+          } else {
+            // Ambiguous — augment existing context with Wikipedia
+            contextStr += "\n\nWikipedia Results:\n" + wikiResults.context;
+            chunks = [...chunks, ...wikiResults.chunks];
+          }
+        }
+      } catch (err) {
+        console.warn("Wikipedia fallback failed:", err.message);
+      }
+    }
+
+    // 4. Generate final answer with (potentially augmented) context
+    const systemPrompt = `You are a document assistant. Answer questions ONLY using the provided context (which may include web search results if local documents were insufficient). 
+If the answer isn't in the context, say "I couldn't find that in the context."
 Be precise, helpful, and concise. Do not use outside knowledge.`;
 
     const messages = [
       { role: "system", content: systemPrompt },
       ...history,
-      { role: "user", content: `Document context:\n\n${contextStr}\n\n---\nQuestion: ${query}` }
+      { role: "user", content: `Context:\n\n${contextStr}\n\n---\nQuestion: ${query}` }
     ];
 
     const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
@@ -206,7 +300,8 @@ Be precise, helpful, and concise. Do not use outside knowledge.`;
 
     res.json({
       answer: data.choices[0].message.content,
-      chunks: retrievedDocs.map(d => d.pageContent)
+      chunks: chunks,
+      webSearchUsed: webSearchUsed
     });
 
   } catch (error) {
